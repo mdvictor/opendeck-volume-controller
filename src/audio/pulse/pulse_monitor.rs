@@ -2,6 +2,7 @@ use crate::{audio, mixer, utils};
 use libpulse_binding::{
     context::{
         Context, FlagSet,
+        State,
         subscribe::{Facility, InterestMaskSet, Operation},
     },
     mainloop::threaded::Mainloop,
@@ -32,102 +33,122 @@ pub fn start_pulse_monitoring() {
     // Start the refresh processor in tokio runtime
     start_refresh_processor();
 
-    // Start PulseAudio monitoring in a regular thread
+    // Start PulseAudio monitoring in a regular thread. If the connection
+    // can't be established (e.g. pipewire-pulse not up yet at login) or
+    // drops later (audio server restart), retry instead of giving up.
     std::thread::spawn(move || {
         println!("Starting PulseAudio monitoring...");
-
-        // Create mainloop
-        let mut mainloop = match Mainloop::new() {
-            Some(m) => m,
-            None => {
-                eprintln!("Failed to create PulseAudio mainloop");
-                return;
-            }
-        };
-
-        if mainloop.start().is_err() {
-            eprintln!("Failed to start PulseAudio mainloop");
-            return;
-        }
-
-        // Create context
-        let mut proplist = Proplist::new().unwrap();
-        proplist
-            .set_str("application.name", "Volume Controller")
-            .unwrap();
-
-        let mut context =
-            match Context::new_with_proplist(&mainloop, "VolumeControllerMonitor", &proplist) {
-                Some(c) => c,
-                None => {
-                    eprintln!("Failed to create PulseAudio context");
-                    return;
-                }
-            };
-
-        // Get the sender for refresh requests
-        let refresh_sender = REFRESH_CHANNEL.0.clone();
-
-        // Set up subscription callback
-        context.set_subscribe_callback(Some(Box::new(move |facility, operation, _index| {
-            match (facility, operation) {
-                (Some(Facility::SinkInput), Some(Operation::New)) => {
-                    println!("New audio application detected");
-                    let _ = refresh_sender.send(());
-                }
-                (Some(Facility::SinkInput), Some(Operation::Removed)) => {
-                    println!("Audio application removed");
-                    let _ = refresh_sender.send(());
-                }
-                (Some(Facility::SinkInput), Some(Operation::Changed)) => {
-                    println!("Audio application volume/mute changed");
-                    let _ = refresh_sender.send(());
-                }
-                (Some(Facility::Sink), Some(Operation::Changed)) => {
-                    println!("System sink (main PC audio) volume/mute changed");
-                    let _ = refresh_sender.send(());
-                }
-                _ => {}
-            }
-        })));
-
-        // Connect to PulseAudio
-        if context.connect(None, FlagSet::NOFLAGS, None).is_err() {
-            eprintln!("Failed to connect to PulseAudio");
-            return;
-        }
-
-        // Wait for connection
+        let mut delay = std::time::Duration::from_secs(1);
         loop {
-            match context.get_state() {
-                libpulse_binding::context::State::Ready => break,
-                libpulse_binding::context::State::Failed => {
-                    eprintln!("PulseAudio connection failed");
-                    return;
-                }
-                libpulse_binding::context::State::Terminated => {
-                    eprintln!("PulseAudio connection terminated");
-                    return;
-                }
-                _ => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
+            match run_monitor_session() {
+                Ok(()) => delay = std::time::Duration::from_secs(1),
+                Err(e) => eprintln!("PulseAudio monitoring error: {}", e),
             }
-        }
-
-        // Subscribe to sink input events and sink events
-        context.subscribe(
-            InterestMaskSet::SINK_INPUT | InterestMaskSet::SINK,
-            |_success| {},
-        );
-
-        println!("PulseAudio monitoring started successfully");
-
-        // Keep the context and mainloop alive
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            eprintln!("PulseAudio monitoring stopped, retrying in {:?}", delay);
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(std::time::Duration::from_secs(10));
+            // Resync the UI with whatever changed while we were disconnected.
+            let _ = REFRESH_CHANNEL.0.send(());
         }
     });
+}
+
+/// Connects to PulseAudio, subscribes to sink/sink-input events and blocks
+/// until the connection dies. Returns `Ok(())` if it was connected at some
+/// point (so the caller resets its backoff), `Err` if it never got ready.
+///
+/// Every call on `context` happens with the threaded mainloop's lock held:
+/// libpulse is not thread-safe, and touching the context while the mainloop
+/// thread is dispatching events races inside `pa_context_connect` — the
+/// socket's IO event can fire before its callback is installed, which makes
+/// libpulse abort the whole process with
+/// `Assertion 'c->callback' failed at pulsecore/socket-client.c`.
+fn run_monitor_session() -> Result<(), String> {
+    let mut mainloop = Mainloop::new().ok_or("failed to create mainloop")?;
+
+    let mut proplist = Proplist::new().ok_or("failed to create proplist")?;
+    let _ = proplist.set_str("application.name", "Volume Controller");
+
+    let mut context = Context::new_with_proplist(&mainloop, "VolumeControllerMonitor", &proplist)
+        .ok_or("failed to create context")?;
+
+    let refresh_sender = REFRESH_CHANNEL.0.clone();
+    context.set_subscribe_callback(Some(Box::new(move |facility, operation, _index| {
+        match (facility, operation) {
+            (Some(Facility::SinkInput), Some(Operation::New)) => {
+                println!("New audio application detected");
+                let _ = refresh_sender.send(());
+            }
+            (Some(Facility::SinkInput), Some(Operation::Removed)) => {
+                println!("Audio application removed");
+                let _ = refresh_sender.send(());
+            }
+            (Some(Facility::SinkInput), Some(Operation::Changed)) => {
+                println!("Audio application volume/mute changed");
+                let _ = refresh_sender.send(());
+            }
+            (Some(Facility::Sink), Some(Operation::Changed)) => {
+                println!("System sink (main PC audio) volume/mute changed");
+                let _ = refresh_sender.send(());
+            }
+            _ => {}
+        }
+    })));
+
+    // Same order pa_simple uses: lock, connect, then start the loop thread
+    // (it blocks on the lock until we release it).
+    mainloop.lock();
+    if context.connect(None, FlagSet::NOFLAGS, None).is_err() {
+        mainloop.unlock();
+        return Err("failed to connect".into());
+    }
+    if mainloop.start().is_err() {
+        mainloop.unlock();
+        return Err("failed to start mainloop".into());
+    }
+    mainloop.unlock();
+
+    let state = |mainloop: &mut Mainloop, context: &Context| {
+        mainloop.lock();
+        let s = context.get_state();
+        mainloop.unlock();
+        s
+    };
+
+    // Wait for connection
+    let result = loop {
+        match state(&mut mainloop, &context) {
+            State::Ready => break Ok(()),
+            State::Failed => break Err("connection failed".to_string()),
+            State::Terminated => break Err("connection terminated".to_string()),
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+
+    if result.is_ok() {
+        mainloop.lock();
+        context.subscribe(InterestMaskSet::SINK_INPUT | InterestMaskSet::SINK, |_success| {});
+        mainloop.unlock();
+
+        println!("PulseAudio monitoring started successfully");
+        // Initial sync, in case apps were already playing before we connected.
+        let _ = REFRESH_CHANNEL.0.send(());
+
+        // Keep the context alive until the server goes away.
+        while state(&mut mainloop, &context).is_good() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    // Tear down under the lock, then stop the loop thread before the
+    // mainloop itself is dropped.
+    mainloop.lock();
+    context.disconnect();
+    drop(context);
+    mainloop.unlock();
+    mainloop.stop();
+
+    result
 }
 
 fn start_refresh_processor() {
